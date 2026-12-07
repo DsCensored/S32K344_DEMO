@@ -29,6 +29,7 @@
 
 /* Can_IdType 里的“扩展帧”标志位 */
 #define XCP_CAN_EXTENDED        (0x80000000UL)
+
 /* 应答使用的硬件发送对象：与诊断/周期报文相同的 HTH (CanHardwareObject_1) */
 #define XCP_TX_HTH              (1U)
 /* XCPonCAN：一个 CTO/DTO 占一整帧 8 字节，没用到的字节填 0 */
@@ -97,7 +98,12 @@ static void XCP_SendFrame(const uint8_t* response, uint8_t length)
 		frame[index] = (index < length) ? response[index] : 0U;
 	}
 
+#if XCP_TX_ID > 0x7FF
 	pdu.id          = (Can_IdType)(((uint32_t)XCP_TX_ID) | XCP_CAN_EXTENDED);
+#else
+	pdu.id          = (Can_IdType)(((uint32_t)XCP_TX_ID));
+#endif
+
 	pdu.length      = (uint8)XCP_RESPONSE_LENGTH;
 	pdu.sdu         = frame;
 	pdu.swPduHandle = 0U;

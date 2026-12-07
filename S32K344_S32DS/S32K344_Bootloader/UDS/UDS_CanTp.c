@@ -165,7 +165,11 @@ static Std_ReturnType UDS_CanTpWrite(Can_IdType canId, const unsigned char *data
 {
 	Can_PduType pdu;
 
+#if UDS_RESP_ADDR >= 0x7FF
 	pdu.id = (Can_IdType)(canId | UDS_TP_CAN_EXTENDED);
+#else
+	pdu.id = (Can_IdType)(canId);
+#endif
 
 #if (UDS_CANTP_CANFD_ENABLE != 0)
 	if (len > 8U)

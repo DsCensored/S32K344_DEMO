@@ -21,7 +21,9 @@ unsigned char UDS_TxBuf[UDS_TX_BUF_LEN];
 UDS_TpStr UDS_RxReq;
 
 #define UDS_TP_HTH              1U
+
 #define UDS_TP_CAN_EXTENDED     0x80000000UL
+
 /* CAN FD frame flag of Can_IdType (CAN_43_FLEXCAN_FD_FRAME_U32). */
 #define UDS_TP_CAN_FD           0x40000000UL
 
@@ -165,7 +167,11 @@ static Std_ReturnType UDS_CanTpWrite(Can_IdType canId, const unsigned char *data
 {
 	Can_PduType pdu;
 
+#if UDS_RESP_ADDR > 0x7FF
 	pdu.id = (Can_IdType)(canId | UDS_TP_CAN_EXTENDED);
+#else
+	pdu.id = (Can_IdType)(canId);
+#endif
 
 #if (UDS_CANTP_CANFD_ENABLE != 0)
 	if (len > 8U)

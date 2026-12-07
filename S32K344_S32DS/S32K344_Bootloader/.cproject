@@ -114,6 +114,7 @@
 									<listOptionValue builtIn="false" value="INIT_STDBY_RAM"/>
 									<listOptionValue builtIn="false" value="ARMCM7_SP"/>
 								</option>
+								<option id="com.freescale.s32ds.cross.gnu.tool.c.compiler.option.optimization.lto.1822188044" name="Link-time optimizer (-flto)" superClass="com.freescale.s32ds.cross.gnu.tool.c.compiler.option.optimization.lto" useByScannerDiscovery="true" value="false" valueType="boolean"/>
 								<inputType id="cdt.managedbuild.tool.gnu.c.compiler.input.443182800" superClass="cdt.managedbuild.tool.gnu.c.compiler.input"/>
 							</tool>
 							<tool id="com.nxp.s32ds.cle.arm.mbs.arm32.bare.gnu.9.2.tool.cpp.compiler.632149561" name="Standard S32DS C++ Compiler" superClass="com.nxp.s32ds.cle.arm.mbs.arm32.bare.gnu.9.2.tool.cpp.compiler">

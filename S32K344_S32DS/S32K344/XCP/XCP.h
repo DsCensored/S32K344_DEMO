@@ -16,7 +16,7 @@
 #include "can_fd_message.h"
 
 #define XCP_RX_ID 0x187A55AA
-#define XCP_TX_ID 0X187BAA55
+#define XCP_TX_ID 0x187BAA55
 
 typedef enum{
 	XCP_CONNECT = 0xFF,
