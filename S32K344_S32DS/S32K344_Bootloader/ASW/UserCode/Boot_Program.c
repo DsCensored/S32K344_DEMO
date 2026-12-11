@@ -178,9 +178,17 @@ static unsigned char BootProg_IsRangeAllowed(unsigned int addr, unsigned int len
     return 0U;
 }
 
-/* Translate a run address into the passive copy the tester is programming.
- * The tester keeps sending the linked addresses (BOOT 0x00400000, APP
- * 0x00448000); direct passive addresses are accepted unchanged. */
+/* Translate a run address into the passive copy the bootloader programs.
+ *
+ * Contract: the tester ALWAYS sends the linked (run) addresses
+ *     BOOT 0x00400000, APP 0x00448000
+ * and never adds the passive offset itself - the whole 0x34 / 0x36 / 0xFF00
+ * address translation lives here, inside the ECU (BOOT_PASSIVE_OFFSET,
+ * Boot.h).  So a change of the partition layout only touches the bootloader.
+ *
+ * Addresses that already point into the passive partition (0x00600000 /
+ * 0x00648000) are accepted unchanged; that keeps testers built before this
+ * convention working. */
 static unsigned int BootProg_MapAddress(unsigned int addr)
 {
     if ((addr >= BOOT_CODE_BASE) && (addr < (BOOT_CODE_BASE + BOOT_CODE_SIZE)))
@@ -496,9 +504,20 @@ unsigned char BootProg_EraseStep(unsigned int addr, unsigned int len,
         return 0U;
     }
 
-    /* FF00 usually uses the same run address as 0x34: erase the passive copy
-     * of the requested range. */
+    /* FF00 carries the run address, exactly like 0x34 (APP 0x00448000).
+     * The passive offset (BOOT_PASSIVE_OFFSET) is added HERE, in the
+     * bootloader: the tester never adds it and never needs to know the
+     * partition layout.  Only the passive copy may be erased. */
     target = BootProg_MapAddress(addr);
+
+    if (target < BOOT_CODE_BACKUP_BASE)
+    {
+        /* Neither a run address of this ECU nor a passive address: there is
+         * nothing the bootloader is allowed to erase. */
+        g_eraseActive = 0U;
+        *status = BOOT_ST_ERASE_RANGE;
+        return 0U;
+    }
 
     /* A different request (or a stale state after a session change) restarts
      * the range.  The DCM calls this function again with the same request
@@ -506,6 +525,8 @@ unsigned char BootProg_EraseStep(unsigned int addr, unsigned int len,
     if ((0U == g_eraseActive) || (g_eraseAddr != addr) ||
         (g_eraseLen != len))
     {
+        /* Align the requested run range outwards to whole 8 KB sectors; the
+         * alignment is done on the mapped (passive) address. */
         start = target & ~(BOOT_APP_ERASE_UNIT - 1U);
         end   = (target + len + BOOT_APP_ERASE_UNIT - 1U) &
                 ~(BOOT_APP_ERASE_UNIT - 1U);
@@ -558,22 +579,46 @@ unsigned char BootProg_EraseStep(unsigned int addr, unsigned int len,
     return 0U;
 }
 
-/* ---------- 工具函数：严格解析版本号 ---------- */
-/* 返回 0 成功；-1 格式错误 */
+/* ---------- 工具函数：解析版本号 ---------- */
+/* 返回 0 成功；-1 格式错误。
+ *
+ * 信息块固定 16 字节。正常编译出来的镜像用 '\0' 补齐；但如果上位机只下发了
+ * 字符串本身的 s-record（后面保持擦除态 0xFF），"1.1.3" 后面就是 0xFF。
+ * 两种结尾都按合法处理（否则只会写 5 字节镜像时报 BOOT_ST_DEP_VER_NEW），
+ * 其他字符仍然拒绝，避免 "1.1.30" 之类被误解析。 */
 static int parse_version(const char *buf, size_t len,
                          int *major, int *minor, int *patch)
 {
-    /* 1. 必须有 '\0' 终止，否则 sscanf 会越界 */
-    if (memchr(buf, '\0', len) == NULL) {
+    char tmp[APP_INFO_BLOCK_SIZE + 1U];
+    int pos = 0;
+    int n;
+
+    if ((0 == buf) || (0U == len))
+    {
         return -1;
     }
 
-    int pos = 0;
-    int n = sscanf(buf, "%9d.%9d.%9d%n", major, minor, patch, &pos);
-    /* 2. 三段必须都匹配上，且整串被消费完 */
-    if (n != 3 || buf[pos] != '\0') {
+    if (len > APP_INFO_BLOCK_SIZE)
+    {
+        len = APP_INFO_BLOCK_SIZE;
+    }
+
+    /* 先拷到带 '\0' 的本地缓冲，sscanf 不会读到块外 */
+    memcpy(tmp, buf, len);
+    tmp[len] = '\0';
+
+    n = sscanf(tmp, "%9d.%9d.%9d%n", major, minor, patch, &pos);
+    if (3 != n)
+    {
         return -1;
     }
+
+    /* 结尾：'\0'（正常零填充）或 0xFF（只写了字符串，其余仍擦除态） */
+    if (('\0' != tmp[pos]) && ((char)0xFF != tmp[pos]))
+    {
+        return -1;
+    }
+
     return 0;
 }
 
@@ -661,36 +706,38 @@ static unsigned char BootProg_Block3Read(unsigned int shaOffset,
                                          unsigned char *sha,
                                          unsigned int *size);
 
-/* TRUE only when block 3 is readable and *both* APP entries are still in the
- * erased state, i.e. this is a new board on which no APP has ever been
- * programmed.
- *
- * The BOOT-only paths refuse to activate a passive partition whose APP does
- * not match the SHA-256 recorded for it - that protects a running product from
- * activating a half-written APP.  On a new board there is no APP to protect:
- * after the swap the ECU simply stays in the bootloader (Boot_AppIsValid()
- * fails), so the check has nothing to verify and the BOOT-only swap is
- * allowed.  A block 3 that cannot be read keeps the strict behaviour. */
-static unsigned char BootProg_NoAppProgrammed(void)
+/* 0xFF01 的判定理由，方便 J-Link 直接看：
+ *   [0] 最后一次 status   [1] 读到的 kBlock3_Pre_FileSize
+ *   [2] 理由码            [3] 0x44455044 ("DEPD" 标记) */
+#define BOOT_DEP_ERR_APP_HEADER   0x300U  /* 被动区 APP 头/向量表非法           */
+#define BOOT_DEP_ERR_HSE          0x301U  /* HSE 算 SHA-256 失败                */
+#define BOOT_DEP_ERR_APP_HASH     0x302U  /* 被动区 APP 与 PreApp 摘要不一致    */
+#define BOOT_DEP_ERR_NOT_RECORDED 0x303U  /* 被动区有 APP，但 Block3 没记录     */
+#define BOOT_DEP_ALLOW_NO_APP     0x310U  /* 被动区没有 APP，放行只刷 BOOT      */
+
+volatile unsigned int g_bootDepDiag[4] = {
+    0xFFFFFFFFUL, 0U, 0U, 0x44455044UL
+};
+
+/* Passive APP 是否在 Block3 里登记过（kBlock3_Pre_*）。
+ * @param sha/size 登记值；未登记时 size 为 0 或 0xFFFFFFFF */
+static unsigned char BootProg_PassiveAppRecorded(unsigned char *sha,
+                                                 unsigned int *size)
 {
-    unsigned char sha[HSE_HASH_SHA256_SIZE];
-    unsigned int nowSize = 0U;
-    unsigned int preSize = 0U;
+    *size = 0U;
 
-    if (FALSE != Nvm_GetBlock3Invalid())
+    if (0U != BootProg_Block3Read(kBlock3_Pre_SHAdata, kBlock3_Pre_FileSize,
+                                  sha, size))
     {
         return 0U;
     }
 
-    if ((0U != BootProg_Block3Read(kBlock3_Now_SHAdata, kBlock3_Now_FileSize,
-                                   sha, &nowSize)) ||
-        (0U != BootProg_Block3Read(kBlock3_Pre_SHAdata, kBlock3_Pre_FileSize,
-                                   sha, &preSize)))
+    if ((0U == *size) || (0xFFFFFFFFUL == *size) || (*size > BOOT_APP_SIZE))
     {
         return 0U;
     }
 
-    return ((0xFFFFFFFFUL == nowSize) && (0xFFFFFFFFUL == preSize)) ? 1U : 0U;
+    return 1U;
 }
 
 unsigned char BSW_stUpdateVerValid = 0;
@@ -751,46 +798,19 @@ unsigned char BootProg_DependencyCheck(unsigned int *status)
     }
     else if (0U != g_bootImage.Valid)
     {
-        /* BOOT-only update: the APP in the passive partition is not changed
-         * and becomes the active one after the swap.  Verify it against the
-         * SHA-256 stored for it by the previous 0xFF02 / 0xACC1
-         * (kBlock3_Pre_*).  The APP version policy is skipped: no new APP.
-         *
-         * New board (no APP programmed anywhere): there is nothing to protect,
-         * the BOOT-only swap is allowed - see BootProg_NoAppProgrammed(). */
-        if (0U == BootProg_NoAppProgrammed())
-        {
-            unsigned char preSha[HSE_HASH_SHA256_SIZE];
-            unsigned int preSize = 0U;
+        /* BOOT-only update。产品要求：AB 切区前**只校验 BOOT**（见下面的 BOOT
+         * 检查），不再校验被动区 APP —— 被动区 BOOT 正常就允许切区；切完后
+         * active 区没有 APP 时 ECU 停在 BOOT 等上位机。
+         * 这里只记录诊断信息，不参与放行判定。 */
+        unsigned char preSha[HSE_HASH_SHA256_SIZE];
+        unsigned int preSize = 0U;
 
-            if ((0U != BootProg_Block3Read(kBlock3_Pre_SHAdata,
-                                           kBlock3_Pre_FileSize,
-                                           preSha, &preSize)) ||
-                (0U == preSize) || (preSize > BOOT_APP_SIZE))
-            {
-                *status = BOOT_ST_DEP_PRE_INVALID;
-                return 0U;
-            }
-
-            if (0U == Boot_ImageHeaderValid(BOOT_APP_BACKUP_BASE, BOOT_APP_BASE,
-                                            BOOT_APP_SIZE))
-            {
-                *status = BOOT_ST_DEP_APP_HEADER;
-                return 0U;
-            }
-
-            if (0U != BootProg_HashRegion(BOOT_APP_BACKUP_BASE, preSize, digest))
-            {
-                *status = BOOT_ST_DEP_HSE;
-                return 0U;
-            }
-
-            if (0 != memcmp(digest, preSha, HSE_HASH_SHA256_SIZE))
-            {
-                *status = BOOT_ST_DEP_PRE_INVALID;
-                return 0U;
-            }
-        }
+        (void)BootProg_PassiveAppRecorded(preSha, &preSize);
+        g_bootDepDiag[1] = preSize;
+        g_bootDepDiag[2] = (0U != Boot_ImageHeaderValid(BOOT_APP_BACKUP_BASE,
+                                                        BOOT_APP_BASE,
+                                                        BOOT_APP_SIZE))
+                           ? 0x000U : BOOT_DEP_ALLOW_NO_APP;
     }
     else
     {
@@ -823,6 +843,7 @@ unsigned char BootProg_DependencyCheck(unsigned int *status)
     }
 
     BSW_stUpdateVerValid = 1U;
+    g_bootDepDiag[0] = BOOT_ST_DEP_OK;
     return 0U;
 }
 
@@ -1213,57 +1234,23 @@ static unsigned int BootProg_RequestSwap(void)
     return (unsigned int)BOOT_ST_AB_OK;
 }
 
-/* Swap to the APP that is already present in the passive partition: verify it
- * against kBlock3_Pre_*, verify the passive BOOT image, shift the Block3
- * entries and ask the HSE to activate the passive block.
+/* Swap to the image that is already present in the passive partition: verify
+ * the passive BOOT image, shift the Block3 entries and ask the HSE to activate
+ * the passive block.
  *
- * Used by 0xFF02 when only a new BOOT was downloaded (the APP does not change,
- * the passive APP becomes the active one after the swap) and by
- * 0x31 01 AC C1.
+ * Used by 0xFF02 when only a new BOOT was downloaded and by 0x31 01 AC C1.
+ *
+ * 按产品要求：AB 切区前**只校验 BOOT**，不再校验被动区 APP。被动区 BOOT
+ * 正常就允许切区；切完后 active 区没有（或损坏的）APP 时 ECU 停在 BOOT。
  *
  * @return BOOT_ST_AB_xxx status */
 static unsigned int BootProg_SwapToPre(void)
 {
-    unsigned char preSha[HSE_HASH_SHA256_SIZE];
     unsigned char digest[HSE_HASH_SHA256_SIZE];
-    unsigned int preSize = 0U;
 
     if (0U != g_abSwapDone)
     {
         return (unsigned int)BOOT_ST_AB_PRECOND;
-    }
-
-    /* The passive APP is described by kBlock3_Pre_*.  A never programmed block
-     * reads as 0xFF, so preSize becomes 0xFFFFFFFF and is rejected.
-     *
-     * New board (no APP programmed anywhere): there is no APP to protect, the
-     * ECU stays in the bootloader after the swap.  The BOOT that is activated
-     * is verified below either way. */
-    if (0U == BootProg_NoAppProgrammed())
-    {
-        if ((0U != BootProg_Block3Read(kBlock3_Pre_SHAdata, kBlock3_Pre_FileSize,
-                                       preSha, &preSize)) ||
-            (0U == preSize) || (preSize > BOOT_APP_SIZE))
-        {
-            return (unsigned int)BOOT_ST_AB_NO_PRE;
-        }
-
-        /* Refuse to activate a passive partition whose APP does not match the
-         * SHA-256 recorded for it (e.g. an interrupted download). */
-        if (0U == Boot_PassiveAppValid())
-        {
-            return (unsigned int)BOOT_ST_AB_APP_HEADER;
-        }
-
-        if (0U != BootProg_HashRegion(BOOT_APP_BACKUP_BASE, preSize, digest))
-        {
-            return (unsigned int)BOOT_ST_AB_HSE_HASH;
-        }
-
-        if (0 != memcmp(digest, preSha, HSE_HASH_SHA256_SIZE))
-        {
-            return (unsigned int)BOOT_ST_AB_PRE_INVALID;
-        }
     }
 
     /* Passive BOOT: a BOOT downloaded in this session is verified against the
@@ -1327,9 +1314,9 @@ unsigned char BootProg_SwapStep(unsigned int *status, unsigned char *more)
             return 0U;
         }
 
-        /* BOOT-only update: the passive APP does not change, so the APP/BOOT
-         * verification and the Block3 shift are the same as for ACC1 (the two
-         * pairs are exchanged). */
+        /* BOOT-only update: 只校验 BOOT，Block3 两对镜像都交换（与 ACC1 相同
+         * 的 Block3 处理）。被动区有没有 APP 不影响放行：切完后若 active 区
+         * 没有 APP，ECU 停在 BOOT。 */
         *status = BootProg_SwapToPre();
         if ((unsigned int)BOOT_ST_AB_OK == *status)
         {
@@ -1416,8 +1403,8 @@ unsigned char BootProg_AbSwap(unsigned int *status)
 {
     g_bootAbSwapDiag[2] = 2U;
 
-    /* Rollback with no new image: same "swap to the passive APP" operation as
-     * the BOOT-only 0xFF02 path. */
+    /* Rollback with no new image: same operation as the BOOT-only 0xFF02 path
+     * (只校验被动区 BOOT，Block3 两对交换)。*/
     *status = BootProg_SwapToPre();
     g_bootAbSwapDiag[0] = *status;
 

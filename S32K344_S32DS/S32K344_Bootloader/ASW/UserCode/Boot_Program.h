@@ -18,6 +18,10 @@
  * The HSE swaps the active/passive partition at the next reset, so the
  * images appear at the run addresses again.
  *
+ * This also holds for 0x31 01 FF 00 (erase): the request carries the run
+ * range and the bootloader adds BOOT_PASSIVE_OFFSET itself.  No tester ever
+ * adds the passive offset - the partition layout is known only to the ECU.
+ *
  * Image integrity is checked with the HSE SHA-256 engine (hse_hash.h): the
  * digest is computed over the image as it is stored (ITCM or PFlash), not over
  * the bytes received on CAN, so a flash programming error is detected too.
@@ -76,9 +80,11 @@
 #define BOOT_ST_DEP_HSE             0x14U   /* HSE SHA-256 计算失败 */
 #define BOOT_ST_DEP_BOOT_HEADER     0x15U   /* 被动区 BOOT 头无效 */
 #define BOOT_ST_DEP_BOOT_HASH       0x16U   /* BOOT SHA-256 不一致 */
-#define BOOT_ST_DEP_PRE_INVALID     0x17U   /* 只刷 BOOT：被动区 APP 与 Block3 Pre 不一致 */
+/* 0x17 已不再返回：按产品要求 AB 切区前只校验 BOOT，不再校验被动区 APP */
+#define BOOT_ST_DEP_PRE_INVALID     0x17U
 
-/* 0xFF02 / 0x31 01 AC C1：AB 切区（不再搬运，改为 HSE 分区切换） */
+/* 0xFF02 / 0x31 01 AC C1：AB 切区（不再搬运，改为 HSE 分区切换）
+ * 只刷 BOOT / 回滚时只校验被动区 BOOT。 */
 #define BOOT_ST_AB_OK               0x00U
 #define BOOT_ST_AB_NOT_CHECKED      0x01U   /* 未通过 0xFF01 依赖校验 */
 #define BOOT_ST_AB_PRECOND          0x02U   /* 下载信息不满足 / 已请求过切区 */
@@ -89,8 +95,8 @@
 #define BOOT_ST_AB_NVM              0x07U   /* Block3 SHA-256/长度写入失败 */
 #define BOOT_ST_AB_HSE              0x08U   /* HSE ACTIVATE_PASSIVE_BLOCK 失败 */
 #define BOOT_ST_AB_HSE_HASH         0x09U   /* HSE SHA-256 计算失败 */
-#define BOOT_ST_AB_NO_PRE           0x0AU   /* ACC1：Block3 Pre SHA-256 无效 */
-#define BOOT_ST_AB_PRE_INVALID      0x0BU   /* ACC1：被动区 APP 与 Pre 不一致 */
+#define BOOT_ST_AB_NO_PRE           0x0AU   /* 保留（不再返回） */
+#define BOOT_ST_AB_PRE_INVALID      0x0BU   /* 保留（不再返回） */
 
 unsigned char BootProg_RequestDownload(unsigned int addr, unsigned int size,
                                        unsigned int *maxBlock);

@@ -1027,15 +1027,14 @@ active/passive 分区。
 ```
 34/36/37  flash driver
 34/36/37  BOOT (0x400000 -> 0x600000)
-31 01 FF 01   BOOT 被动区头 + 回读 SHA 比较；
-              被动区 APP 仍按 Block3 Pre 校验（APP 本次不更新，跳过版本策略）
+31 01 FF 01   BOOT 被动区头 + 回读 SHA 比较（APP 本次不更新，跳过版本策略；
+              不再校验被动区 APP）
 31 01 FF 02   1. 被动区 BOOT 头/SHA 检查（用本次 0x37 的摘要）
-              2. 被动区 APP 与 Block3 Pre 一致
-              3. Block3 两对镜像都交换：Pre <- old Now，Now <- old Pre
+              2. Block3 两对镜像都交换：Pre <- old Now，Now <- old Pre
                  （换区后运行的是被动区原有 APP/BOOT，与 Pre 对应；
                   本次下载的新 BOOT 已由第 1 步验证，它就是新的 Now）
-              4. HSE 切区；成功则 kBlock3_program_cnt++，正响应后自动复位
-复位后新 BOOT + 被动区原 APP 运行
+              3. HSE 切区；成功则 kBlock3_program_cnt++，正响应后自动复位
+复位后新 BOOT + 被动区原 APP 运行；被动区没有 APP 时停在 BOOT 等上位机
 ```
 
 > 只刷 BOOT 时 APP 会随分区一起切到另一区的旧/当前版本，这是允许的。
@@ -1048,12 +1047,10 @@ active/passive 分区。
 
 ```
 31 01 AC C1
-    1. 读 Block3 Pre SHA/长度；无效则回 0x0A
-    2. 被动区 APP 头 + 回读 SHA-256 必须与 Pre 一致（否则 0x0B）
-    3. 被动区 BOOT：头 + 回读 SHA-256 必须与 kBlock3_PreBootSHAdata
-       一致（否则 0x05）
-    4. Block3 两对镜像都交换：Pre <- old Now，Now <- old Pre
-    5. HSE 切区；正响应后自动复位（ACC1 不计数，因为没有编程动作）
+    1. 被动区 BOOT：头 + 回读 SHA-256 必须与 kBlock3_PreBootSHAdata
+       一致（否则 0x05）。只校验 BOOT，不校验被动区 APP。
+    2. Block3 两对镜像都交换：Pre <- old Now，Now <- old Pre
+    3. HSE 切区；正响应后自动复位（ACC1 不计数，因为没有编程动作）
 ```
 
 **0xFF02 / 0x31 01 AC C1 的 status（`71 <subFn> <RID> <status>`）**
@@ -1070,11 +1067,34 @@ active/passive 分区。
 | `0x07` | Block3 SHA/长度写入失败 | Fee/DFlash 提交失败 |
 | `0x08` | HSE 切区服务失败 | HSE 不是 AB Swap 固件/HSE 忙 |
 | `0x09` | HSE SHA-256 计算失败 | HSE 未就绪 / 地址非法 |
-| `0x0A` | ACC1：Block3 Pre 无效 | 还没通过 FF02 建立被动区 SHA |
-| `0x0B` | ACC1：被动区 APP 与 Pre 不一致 | 被动区 APP 被改过/下载中断 |
+| `0x0A` | 保留（不再返回） | 被动区 APP 不再参与切区判定 |
+| `0x0B` | 保留（不再返回） | 同上 |
 
-FF01（`71 01 FF 01 <status>`）在只刷 BOOT 时新增：`0x17` = Block3 Pre 无效或
-被动区 APP 与 Pre 不一致（需要先跑一次完整的 APP 升级建立 Pre）。
+FF01（`71 01 FF 01 <status>`）的常见返回：
+
+| status | 含义 | 处理 |
+| --- | --- | --- |
+| `0x00` | 通过，可以 FF02 | — |
+| `0x04` | 解析不了 active 区 APP 版本（`0x448100`） | active 区 APP 的版本块缺失/损坏 |
+| `0x05` | 解析不了被动区 APP 版本（`0x648100`） | **APP 还没下到被动区**，或只下了代码没下 `0x100..0x17F` 信息块；先完成 APP 的 34/36/37 再 FF01 |
+| `0x06` | 不是严格升级（同级/降级） | 需要时先发 `2E F7 F7 01` 强制 |
+| `0x17` | **已不再返回** | 旧版本用来拦"被动区 APP 与 Block3 不一致" |
+
+**AB 切区前只校验 BOOT**（产品要求，2026-12-09 起）：
+
+- 只刷 BOOT 的 `0xFF01` / `0xFF02`（含 `0xACC1`）**不再检查被动区 APP**，
+  只校验本次下载的 BOOT（头 + 回读 SHA-256，或没有新 BOOT 时用 `PreBoot`）；
+- 切区后 active 区没有（或损坏的）APP 时，`Boot_AppIsValid()` 失败，ECU 停在
+  BOOT 等上位机；下次刷 APP 走"首次编程"路径（不做版本比较）。
+
+| 被动区 APP 状态 | 结果（只刷 BOOT / ACC1） |
+| --- | --- |
+| 没有可启动的 APP | 放行，切完后停在 BOOT |
+| 有 APP（无论与 Block3 是否一致） | 放行，切完后运行该 APP |
+
+> 版本解析（`parse_version`）接受 `'\0'` 和 `0xFF` 两种结尾：信息块正常是 16 字节
+> 零填充；上位机若只下发字符串本身（5 字节 "1.1.3"），后面保持擦除态 0xFF 也算合法，
+> 不会再误报 `0x05`。
 
 **Block3 不变量**（`ASW/UserCode/NvmApp.h`，payload 偏移，全部小端）
 
@@ -1207,8 +1227,17 @@ DCM 状态寄存器 **DCMSTAT = 0x402A_C000**：
 | [2] | 1 = 0xFF02，2 = 0xACC1 |
 | [3] | `0x41425357`（"ABSW" 标记） |
 
+只刷 BOOT 时 `0xFF01` 的判定理由：J-Link 读 `g_bootDepDiag[4]`
+
+| 下标 | 含义 |
+| --- | --- |
+| [0] | 最后一次 status（`0x00` / `0x14` / `0x17` …） |
+| [1] | 读到的 `kBlock3_Pre_FileSize`（`0xFFFFFFFF` = 没登记过） |
+| [2] | 理由码：`0x300` 被动区 APP 头非法 / `0x301` HSE 失败 / `0x302` 摘要不一致 / `0x303` 有 APP 但没登记 / `0x310` 被动区无 APP，放行 |
+| [3] | `0x44455044`（"DEPD" 标记） |
+
 **编译验证**：`S32K344_Bootloader/Debug_FLASH` 下 `make all` 通过（GCC 10.2，
-无警告）；`text 111 096 / data 14 208 / bss 23 816`，仍远小于 256 KB BOOT 区。
+无警告）；`text 111 512 / data 14 528 / bss 23 976`，仍远小于 256 KB BOOT 区。
 
 
 

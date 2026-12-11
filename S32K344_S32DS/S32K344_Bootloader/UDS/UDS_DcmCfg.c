@@ -818,7 +818,10 @@ static unsigned char UDS_DcmTransferExit(const unsigned char *req,
  */
 
 /* 0xFF00: erase [address, address + length), one 8 KB sector per DCM poll.
- * Returning 0x78 makes the DCM call this routine again on its next poll. */
+ * The address is the RUN address (APP 0x00448000); BootProg_EraseStep maps it
+ * into the passive partition itself (+BOOT_PASSIVE_OFFSET) and aligns the
+ * range outwards to whole 8 KB sectors.  Returning 0x78 makes the DCM call
+ * this routine again on its next poll. */
 static unsigned char UDS_DcmRoutineErase(const unsigned char *req, unsigned int len,
                                          unsigned int *status)
 {
