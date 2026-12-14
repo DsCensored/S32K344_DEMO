@@ -230,6 +230,15 @@ SECTIONS
         . = ALIGN(4);
         HSE_LOOP_ADDR = .;
         LONG(0x0);
+        /* HSE 驱动（hse_ecc/hse_host/hse_trng）自带同名输入段 .non_cacheable_data，
+         * 不在这里收进来会变成孤儿段：链接器把它紧跟在后面放置，而下面的
+         * __non_cacheable_data_rom_end 看不到它，会让 .data_tcm_data 的加载地址
+         * 压在它上面（XCP 标定量一多就报 LMA overlaps）。ALIGN(32) 保持 HSE
+         * 缓冲区原来的地址不变。 */
+        . = ALIGN(32);
+        *(.non_cacheable_data)
+        *(.non_cacheable_data.*)
+        . = ALIGN(4);
         __non_cacheable_data_end__ = .;
     } > int_sram_no_cacheable
 

@@ -36,6 +36,22 @@
 2. `XCP_Para.h` 中声明：`extern uint16 XCP_Cal_xxx;`
 3. 在 `.map` 里查该变量在 `.xcp_cal` 段的地址，作为 A2L 中标定量的地址。
 
+### 初值为 0 / 根本不写初值
+
+`XCP_CAL_DATA` 里的 `section(".xcp_cal")` 优先于编译器的“零初始化进 `.bss`”规则：
+`= 0`、`= {0}`、甚至完全不写初值的变量，仍然落在 `.xcp_cal`（`.map` 里是 `D`，不是
+`B`），全 0 内容作为初始化数据写进 Flash，上电由拷贝表搬到 DTCM。所以零初始化不影响
+标定，只是这些 0 也占 Flash 字节。
+
+反过来说：**定义处漏掉 `XCP_CAL_DATA`** 时，`= 0` 的变量才会真的进 `.bss`（SRAM
+`0x2040xxxx`），它不在 `.xcp_cal` 窗口内 → `SET_MTA` 回 `FE 22`（拒绝），这是设计使然。
+自查：`arm-none-eabi-nm Debug_FLASH/S32K344.elf | findstr XCP_Cal`，`D` 才对，`B` 说明漏了属性。
+
+`.data_tcm_data` 的 Flash 加载地址接在 `.non_cacheable_data` 之后。注意 HSE 驱动
+（`hse_ecc/hse_host/hse_trng`）自带一个同名的 `.non_cacheable_data` 输入段，链接脚本已把它
+显式收进同一个输出段；否则它会被当成孤儿段单独放置，而脚本里的长度符号少算 0x338 字节，
+`.data_tcm_data` 的加载地址就会压到 HSE 数据上（标定量一多就报 `LMA overlap` 链接错误）。
+
 ## 3. 地址保护
 
 只有 `.xcp_cal` 段（位于 DTCM）可以被 XCP 访问：

@@ -15,12 +15,14 @@
 #include "XCP_Para.h"
 #include "XCP.h"
 
-#if XCP_ENABLE
+#ifndef XCP_CAL_DATA
+#define XCP_CAL_DATA
+#endif
+
 
 XCP_CAL_DATA uint8_t  XCP_Cal_u8Demo      = 0x5AU;
 XCP_CAL_DATA uint16_t XCP_Cal_u16Demo     = 0x1234U;
 XCP_CAL_DATA uint32_t XCP_Cal_u32Demo     = 0x12345678UL;
 XCP_CAL_DATA float    XCP_Cal_f32Demo     = 1.0F;
 XCP_CAL_DATA uint8_t  XCP_Cal_au8Demo[8]  = {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U};
-
-#endif /* XCP_ENABLE */
+XCP_CAL_DATA uint8_t  XCP_Cal_au8Demo2[128]  = {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U};
