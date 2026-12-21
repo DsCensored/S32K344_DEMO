@@ -3,7 +3,7 @@
  *
  *  DCM user configuration:
  *    - service table with session, security and addressing requirements
- *      (0x10/0x11/0x22/0x27/0x2E/0x31)
+ *      (0x10/0x11/0x22/0x27/0x2E/0x2F/0x31)
  *    - service handlers
  *    - security seed/key algorithm
  *    - routine table and routine handlers
@@ -67,6 +67,41 @@ static void UDS_DcmResetCommunicationControl(void)
 	UDS_DcmApplyCommunicationControl();
 }
 
+/*
+ * 0x2F InputOutputControlByIdentifier force-control state.
+ *
+ * UDS_DcmForceCtrl[] is the single list of force-control registers.  RTE.c
+ * only applies them to the output pins through GPIO_OUT_RTE[].ForceCtrl:
+ *
+ *   index  control ID  RTE output       ASW signal          pin
+ *   0      0x4441      GPIO_OUT_RTE[0]  ASW_stLEDR1Ctrl     PA29 (R)
+ *   1      0x4442      GPIO_OUT_RTE[1]  ASW_stLEDG1Ctrl     PA30 (G)
+ *   2      0x4443      GPIO_OUT_RTE[2]  ASW_stLEDB1Ctrl     PA31 (B)
+ *   3      0x4444      GPIO_OUT_RTE[3]  ASW_stLEDY1Ctrl     PB18 (Y)
+ *
+ * Register value: 0xFF = released (RTE follows the ASW signal),
+ *                 0/1  = forced output level.
+ */
+#define UDS_DCM_FORCE_CTRL_ID_BASE   0x4441U
+#define UDS_DCM_FORCE_CTRL_COUNT     4U
+#define UDS_DCM_FORCE_CTRL_RELEASED  0xFFU
+
+unsigned char UDS_DcmForceCtrl[UDS_DCM_FORCE_CTRL_COUNT] =
+{
+	UDS_DCM_FORCE_CTRL_RELEASED, UDS_DCM_FORCE_CTRL_RELEASED,
+	UDS_DCM_FORCE_CTRL_RELEASED, UDS_DCM_FORCE_CTRL_RELEASED
+};
+
+static void UDS_DcmForceCtrlReleaseAll(void)
+{
+	unsigned int i;
+
+	for (i = 0U; i < UDS_DCM_FORCE_CTRL_COUNT; i++)
+	{
+		UDS_DcmForceCtrl[i] = UDS_DCM_FORCE_CTRL_RELEASED;
+	}
+}
+
 #if UDS27_ALGO_ECC521
 /*
  * UDS 0x27（ECC-P521 / ECDSA-SHA256，上位机签名、ECU 验签）
@@ -113,6 +148,11 @@ static unsigned char UDS_DcmSetSession(UDS_DcmSessionType session, unsigned int 
 	 * ECU silent after the session ends. */
 	if (UDS_DCM_SESSION_DEFAULT == session)
 	{
+		/* 0x2F force control is only allowed in the extended session, so
+		 * returning to the default session releases every forced output
+		 * back to normal ASW/RTE control. */
+		UDS_DcmForceCtrlReleaseAll();
+
 		UDS_DcmResetCommunicationControl();
 
 		/* 0x85 02 must not survive the session: otherwise no DTC would ever
@@ -879,6 +919,113 @@ static unsigned char UDS_DcmWriteDataByIdentifier(const unsigned char *req,
 	UDS_TxBuf[2] = req[2];
 	*rspLen = 3U;
 	return 0U;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Input output control 0x2F                                                 */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * 0x2F InputOutputControlByIdentifier (force control).
+ *
+ * The force-control state lives in UDS_DcmForceCtrl[] above; each register
+ * is applied to the matching output of GPIO_OUT_RTE[] in RTE.c.  Control IDs
+ * are assigned in register/table order starting at UDS_DCM_FORCE_CTRL_ID_BASE
+ * (0x4441):
+ *
+ *   0x4441  ASW_stLEDR1Ctrl  PA29  R
+ *   0x4442  ASW_stLEDG1Ctrl  PA30  G
+ *   0x4443  ASW_stLEDB1Ctrl  PA31  B
+ *   0x4444  ASW_stLEDY1Ctrl  PB18  Y
+ *
+ * Request (ISO 14229-1):
+ *   2F <DID hi> <DID lo> <inputOutputControlParameter> [<controlState>]
+ *
+ * Supported inputOutputControlParameter values:
+ *   0x00 returnControlToECU   release the force; the output follows ASW again
+ *   0x03 shortTermAdjustment  force the output to controlState 0x00 or 0x01
+ *
+ * Positive response:
+ *   6F <DID hi> <DID lo> <inputOutputControlParameter> [<controlState>]
+ *
+ * The session (Extended), security (Level 1) and addressing (physical)
+ * requirements are enforced by the UDS_DcmServices[] entry before this
+ * handler is called.  Returning to the default session (explicitly or by
+ * the S3 timeout) releases every active force control, see
+ * UDS_DcmSetSession() and UDS_DcmCfgSessionTimeout().
+ */
+static unsigned char UDS_DcmInputOutputControlByIdentifier(const unsigned char *req,
+                                                           unsigned int len,
+                                                           unsigned int *rspLen)
+{
+	unsigned short ctrlId;
+	unsigned int index;
+	unsigned char iocp;
+	unsigned char value;
+
+	if (len < 4U)
+	{
+		return (unsigned char)NRC_INCORRECT_MESSAGE_LENGTH_OR_INVALID_FORMAT;
+	}
+
+	ctrlId = (unsigned short)(((unsigned short)req[1] << 8) | (unsigned short)req[2]);
+	iocp = req[3];
+
+	if (ctrlId < UDS_DCM_FORCE_CTRL_ID_BASE)
+	{
+		return (unsigned char)NRC_REQUEST_OUT_OF_RANGE;
+	}
+
+	index = (unsigned int)(ctrlId - UDS_DCM_FORCE_CTRL_ID_BASE);
+	if (index >= UDS_DCM_FORCE_CTRL_COUNT)
+	{
+		return (unsigned char)NRC_REQUEST_OUT_OF_RANGE;
+	}
+
+	if (0x00U == iocp)
+	{
+		/* 2F <DID> 00: no controlState parameter. */
+		if (len != 4U)
+		{
+			return (unsigned char)NRC_INCORRECT_MESSAGE_LENGTH_OR_INVALID_FORMAT;
+		}
+
+		UDS_DcmForceCtrl[index] = UDS_DCM_FORCE_CTRL_RELEASED;
+
+		UDS_TxBuf[1] = req[1];
+		UDS_TxBuf[2] = req[2];
+		UDS_TxBuf[3] = iocp;
+		*rspLen = 4U;
+		return 0U;
+	}
+
+	if (0x03U == iocp)
+	{
+		/* 2F <DID> 03 <controlState>: the outputs are single-bit values. */
+		if (len != 5U)
+		{
+			return (unsigned char)NRC_INCORRECT_MESSAGE_LENGTH_OR_INVALID_FORMAT;
+		}
+
+		value = req[4];
+		if (value > 1U)
+		{
+			return (unsigned char)NRC_REQUEST_OUT_OF_RANGE;
+		}
+
+		UDS_DcmForceCtrl[index] = value;
+
+		UDS_TxBuf[1] = req[1];
+		UDS_TxBuf[2] = req[2];
+		UDS_TxBuf[3] = iocp;
+		UDS_TxBuf[4] = value;   /* controlStateRecord: current forced state */
+		*rspLen = 5U;
+		return 0U;
+	}
+
+	/* 0x01 resetToDefault, 0x02 freezeCurrentState and every reserved /
+	 * manufacturer-specific value are not implemented. */
+	return (unsigned char)NRC_SUBFUNCTION_NOT_SUPPORTED;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1742,6 +1889,9 @@ unsigned char UDS_DcmIsCommunicationDisabled(void)
  *   0x27 SecurityAccess             all sessions          no security
  *   0x28 CommunicationControl       Extended              no security
  *   0x2E WriteDataByIdentifier      Extended, Programming Level 1
+ *   0x2F InputOutputControlByIdentifier
+ *                                   Extended              Level 1
+ *                                   physical addressing only
  *   0x31 RoutineControl             Extended, Programming Level 1
  *                                   physical addressing only
  *   0x85 ControlDtcSetting          Extended              no security
@@ -1771,6 +1921,8 @@ const UDS_DcmServiceType UDS_DcmServices[] =
 	{0x28U, 0x03U, UDS_DCM_SESSION_MASK_EXTENDED,                      UDS_DCM_SECURITY_NONE,  UDS_DCM_ADDR_MASK_ALL,  UDS_DcmCommunicationControl},
 
 	{0x2EU, UDS_DCM_NO_SUBFN, UDS_DCM_SESSION_MASK_EXTENDED,           UDS_DCM_SECURITY_NONE,  UDS_DCM_ADDR_MASK_ALL,  UDS_DcmWriteDataByIdentifier},
+
+	{0x2FU, UDS_DCM_NO_SUBFN, UDS_DCM_SESSION_MASK_EXTENDED,           UDS_DCM_SECURITY_LEVEL1, UDS_DCM_ADDR_MASK_PHYSICAL, UDS_DcmInputOutputControlByIdentifier},
 
 	{0x27U, 0x01U, UDS_DCM_SESSION_MASK_EXTENDED,                      UDS_DCM_SECURITY_NONE,  UDS_DCM_ADDR_MASK_ALL,  UDS_DcmSeedRequest},
 	{0x27U, 0x02U, UDS_DCM_SESSION_MASK_EXTENDED,                      UDS_DCM_SECURITY_NONE,  UDS_DCM_ADDR_MASK_ALL,  UDS_DcmKeyRequest},
@@ -1803,12 +1955,20 @@ const unsigned int UDS_DcmServiceCount =
 
 void UDS_DcmCfgInit(void)
 {
+	/* No output is forced after power-up / reset. */
+	UDS_DcmForceCtrlReleaseAll();
+
 	/* Start with all communication enabled. */
 	UDS_DcmResetCommunicationControl();
 }
 
 void UDS_DcmCfgSessionTimeout(void)
 {
+	/* The S3 timeout drops the session to Default: all 0x2F force controls
+	 * must be released so every output returns to normal application
+	 * control. */
+	UDS_DcmForceCtrlReleaseAll();
+
 	/* The application stays in the default session on an S3 timeout.  The
 	 * session change also restores the default communication state, so a
 	 * disabled ECU cannot stay silent forever. */
@@ -1854,8 +2014,6 @@ __attribute__((weak)) void UDS_DCM_ResetHook(void)
 {
 	Mcu_PerformReset();
 }
-
-
 
 
 
